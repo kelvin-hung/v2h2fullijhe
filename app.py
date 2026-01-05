@@ -14,6 +14,8 @@ import json
 import time
 import io
 import zipfile
+import hashlib
+import tempfile
 import importlib.util
 from pathlib import Path
 
@@ -22,9 +24,6 @@ import streamlit as st
 import matplotlib.pyplot as plt
 
 
-# -----------------------------
-# Helpers
-# -----------------------------
 @st.cache_resource
 def load_ve_module(ve_py_path: str):
     ve_py_path = str(Path(ve_py_path).expanduser().resolve())
@@ -40,7 +39,6 @@ def load_ve_module(ve_py_path: str):
 def load_case_from_lmdb(ve_py_path: str, dataset_dir: str, sim_id: int, nt_max_guess: int = 8000):
     ve = load_ve_module(ve_py_path)
     phi, k, p_list, sg_obs = ve.load_sim_to_memory(dataset_dir, int(sim_id), Nt_max=nt_max_guess)
-    # lists -> arrays
     p = np.asarray(p_list, dtype=np.float32)
     sg = np.asarray(sg_obs, dtype=np.float32)
     return phi.astype(np.float32), k.astype(np.float32), p, sg
@@ -97,47 +95,42 @@ def _dict_input(title, d, keys, help_text=None):
 
 
 def _mc_sample_params(base_params: dict, n: int, mode: str, scale: float, seed: int):
-    """
-    Simple uncertainty around a calibrated parameter set.
-    - 'lognormal': multiplies positive params by lognormal noise.
-    - 'gaussian' : additive Gaussian noise.
-    """
     rng = np.random.default_rng(int(seed))
     keys = list(base_params.keys())
     base = np.array([float(base_params[k]) for k in keys], dtype=np.float64)
     samples = []
     for _ in range(int(n)):
         if mode == "lognormal":
-            # multiplicative, keeps positivity
             eps = rng.normal(0.0, scale, size=base.shape)
             s = base * np.exp(eps)
         else:
             eps = rng.normal(0.0, scale, size=base.shape)
             s = base + eps * (np.abs(base) + 1e-12)
-        samp = {k: float(v) for k, v in zip(keys, s)}
-        samples.append(samp)
+        samples.append({k: float(v) for k, v in zip(keys, s)})
     return samples
 
 
 def _run_forward(ve, phi, k_norm, well, p_series, params, nt, fit_pressure, use_pred_p_for_vel):
-    sg_pred, p_pred, sg_mob, sg_res, diag = ve.simulate_ve(
+    out = ve.simulate_ve(
         p_series[:nt], k_norm, well, params,
         fit_pressure=bool(fit_pressure),
         use_pred_p_for_vel=bool(use_pred_p_for_vel)
     )
-    sg_pred = np.asarray(sg_pred, dtype=np.float32)
+    if isinstance(out, tuple) and len(out) >= 2:
+        sg_pred = np.asarray(out[0], dtype=np.float32)
+        diag = out[-1] if isinstance(out[-1], dict) else {}
+    else:
+        sg_pred = np.asarray(out, dtype=np.float32)
+        diag = {}
     return sg_pred, diag
 
 
-def _compute_rmse_map(pred, obs):
-    # per time RMSE over grid
+def _compute_rmse_t(pred, obs):
     diff = pred - obs
-    rmse_t = np.sqrt(np.mean(diff * diff, axis=(1, 2)))
-    return rmse_t
+    return np.sqrt(np.mean(diff * diff, axis=(1, 2)))
 
 
 def _compute_iou_t(pred, obs, thr=0.02):
-    # IoU(t) over binary exceedance masks
     P = pred > thr
     O = obs > thr
     inter = np.sum(P & O, axis=(1, 2)).astype(np.float64)
@@ -153,12 +146,19 @@ def _radius_eq_t(area):
     return np.sqrt(area / np.pi)
 
 
-# -----------------------------
-# App
-# -----------------------------
-st.set_page_config(page_title="VE2Plume – H2 plume decision tool", layout="wide")
+def _resolve_extracted_dataset(root: Path):
+    if (root / "data.mdb").exists():
+        return root
+    hits = list(root.rglob("data.mdb"))
+    if not hits:
+        return None
+    hits = sorted(hits, key=lambda p: len(p.parts))
+    return hits[0].parent
 
+
+st.set_page_config(page_title="VE2Plume – H2 plume decision tool", layout="wide")
 st.title("VE2Plume – Hysteresis-aware VE gravity-current model (decision dashboard)")
+
 
 with st.sidebar:
     st.header("1) Paths")
@@ -167,15 +167,17 @@ with st.sidebar:
         value=str(Path(__file__).with_name("ve2plume_full_rti_sti.py")),
         help="Point this to your VE python file. Default assumes it sits next to app.py."
     )
-    # Use an absolute default so the bundled ./dataset is found even if Streamlit
-    # is launched from another working directory.
-        default_dataset = str(Path.home() / "Downloads" / "ve2plume_streamlit_tool" / "dataset")
 
+    default_dataset_local = (Path(__file__).parent / "dataset").resolve()
+    fallback_downloads = (Path.home() / "Downloads" / "ve2plume_streamlit_tool" / "dataset")
+    default_dataset = str(default_dataset_local if default_dataset_local.exists() else fallback_downloads)
+
+    st.subheader("Dataset")
     data_source = st.radio(
         "Dataset source",
         ["Local folder", "Upload ZIP"],
         index=0,
-        help="If you are running on Streamlit Cloud, use Upload ZIP because the app cannot access your local Windows path."
+        help="If running remotely, use Upload ZIP because the app cannot access your local Windows path."
     )
 
     uploaded_zip = None
@@ -189,95 +191,113 @@ with st.sidebar:
         uploaded_zip = st.file_uploader(
             "Upload dataset ZIP",
             type=["zip"],
-            help="Zip the *dataset folder* (containing data.mdb and lock.mdb) and upload it here."
+            help="Zip the *dataset folder* (containing data.mdb and lock.mdb) and upload it."
         )
         dataset_dir = ""
 
-    def _resolve_extracted_dataset(root: Path):
-        # The ZIP may contain dataset/ or the files directly.
-        if (root / "data.mdb").exists():
-            return root
-        # Search for LMDB-style data.mdb
-        hits = list(root.rglob("data.mdb"))
-        if not hits:
-            return None
-        # Prefer the closest match to the root
-        hits = sorted(hits, key=lambda p: len(p.parts))
-        return hits[0].parent
+    st.header("2) Case & controls")
+    sim_id = st.number_input("sim_id", min_value=0, value=0, step=1)
+    nt = st.number_input("Nt (max timesteps)", min_value=1, value=61, step=1)
+    tidx = st.number_input("tidx (map time index)", value=60, step=1)
+    thr = st.number_input("Threshold thr for plume mask (Sg > thr)", min_value=0.0, value=0.02, step=0.005, format="%.3f")
 
-    p_dataset = None
-    if data_source == "Upload ZIP":
-        if uploaded_zip is None:
-            st.info("Upload a ZIP file to continue.")
+    st.header("3) Solver flags")
+    fit_pressure = st.checkbox("fit_pressure", value=False)
+    use_pred_p_for_vel = st.checkbox("use_pred_p_for_vel", value=False)
+
+    st.header("4) Calibration (optional)")
+    do_calib = st.checkbox("Enable calibration", value=False)
+    n_iter = st.number_input("calib n_iter", min_value=10, value=250, step=10, disabled=not do_calib)
+    step_scale = st.number_input("calib step_scale", min_value=1e-6, value=0.15, step=0.01, format="%.3f", disabled=not do_calib)
+    calib_seed = st.number_input("calib seed", min_value=0, value=123, step=1, disabled=not do_calib)
+
+    st.header("5) Uncertainty (Monte Carlo)")
+    uq_on = st.checkbox("Enable UQ", value=True)
+    B = st.number_input("MC samples B", min_value=10, value=200, step=10, disabled=not uq_on)
+    uq_mode = st.selectbox("UQ noise mode", ["lognormal", "gaussian"], index=0, disabled=not uq_on)
+    uq_scale = st.number_input("UQ noise scale", min_value=0.0, value=0.20, step=0.05, format="%.3f", disabled=not uq_on)
+    uq_seed = st.number_input("UQ seed", min_value=0, value=7, step=1, disabled=not uq_on)
+
+    st.header("6) Output")
+    out_dir = st.text_input("out_dir", value=str((Path(__file__).parent / "outputs").resolve()))
+
+
+# Resolve dataset path
+if data_source == "Upload ZIP":
+    if uploaded_zip is None:
+        st.warning("Upload a dataset ZIP in the sidebar (or switch to Local folder).")
+        st.stop()
+
+    b = uploaded_zip.getvalue()
+    sig = hashlib.sha1(b).hexdigest()
+
+    if st.session_state.get("dataset_zip_sig") != sig:
+        tmp_root = Path(tempfile.mkdtemp(prefix="ve2plume_dataset_"))
+        zip_path = tmp_root / "dataset.zip"
+        zip_path.write_bytes(b)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(tmp_root)
+        ds = _resolve_extracted_dataset(tmp_root)
+        if ds is None:
+            st.error("Could not find 'data.mdb' inside the uploaded ZIP. Zip the dataset folder (it must contain data.mdb and lock.mdb).")
             st.stop()
-        import hashlib, tempfile
-        b = uploaded_zip.getvalue()
-        sig = hashlib.sha1(b).hexdigest()
-        if st.session_state.get("dataset_zip_sig") != sig:
-            tmp_root = Path(tempfile.mkdtemp(prefix="ve2plume_dataset_"))
-            zip_path = tmp_root / "dataset.zip"
-            zip_path.write_bytes(b)
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(tmp_root)
-            ds = _resolve_extracted_dataset(tmp_root)
-            if ds is None:
-                st.error("Could not find 'data.mdb' inside the uploaded ZIP. Please zip the dataset folder (it should contain data.mdb and lock.mdb).")
-                st.stop()
-            st.session_state["dataset_zip_sig"] = sig
-            st.session_state["dataset_dir_uploaded"] = str(ds)
-        p_dataset = Path(st.session_state["dataset_dir_uploaded"])
-        dataset_dir = str(p_dataset)
-        st.caption(f"Using uploaded dataset: {p_dataset}")
-    else:
-        p_dataset = Path(dataset_dir).expanduser()
+        st.session_state["dataset_zip_sig"] = sig
+        st.session_state["dataset_dir_uploaded"] = str(ds)
+
+    p_dataset = Path(st.session_state["dataset_dir_uploaded"])
+    dataset_dir = str(p_dataset)
+    st.caption(f"Using uploaded dataset: {p_dataset}")
+else:
+    p_dataset = Path(dataset_dir).expanduser()
+
+# Validate dataset folder
 if not p_dataset.exists():
     st.warning("Dataset folder not found. Please set the full path in the sidebar (Local folder) or switch to Upload ZIP.")
     st.info(r"Windows example: C:\Users\<you>\Downloads\ve2plume_streamlit_tool\dataset")
     st.stop()
+
 if p_dataset.is_file():
     st.warning("You selected a file. Please select the *folder* that contains LMDB files (data.mdb/lock.mdb).")
     st.stop()
-# Quick diagnostics to help users validate the folder
-try:
-    files = sorted([x.name for x in p_dataset.iterdir()])
-    preview = ", ".join(files[:12]) + (" ..." if len(files) > 12 else "")
-    st.sidebar.info(f"Dataset contents ({len(files)} files): {preview}")
-except Exception:
-    pass
+
+
+# Load VE module + case
+ve = load_ve_module(ve_py_path)
 
 with st.spinner("Loading LMDB case into memory..."):
-    phi, k, p_series, sg_obs = load_case_from_lmdb(ve_py_path, dataset_dir, int(sim_id), nt_max_guess=getattr(ve, "NT_MAX_GUESS", 8000))
+    phi, k, p_series, sg_obs = load_case_from_lmdb(
+        ve_py_path, dataset_dir, int(sim_id),
+        nt_max_guess=getattr(ve, "NT_MAX_GUESS", 8000)
+    )
 
 nx, ny = phi.shape
-nt = int(min(nt, len(p_series), len(sg_obs)))
+nt = int(min(int(nt), len(p_series), len(sg_obs)))
+tidx = int(tidx)
+if tidx < 0:
+    tidx = nt + tidx
 tidx = int(min(max(0, tidx), nt - 1))
 
 k_norm, k_eff = _normalize_k(ve, k)
 well = _ensure_well(ve, phi, p_series[:nt])
 
-# Layout
 colA, colB = st.columns([1.05, 1.0], gap="large")
 
 with colA:
     st.subheader("Case overview")
-    st.write(
-        f"- Grid: **{nx}×{ny}**  |  Nt used: **{nt}**  |  Well (i,j): **{well}**  |  k_eff (geom mean): **{k_eff:.3g}**"
-    )
-    figp = _plot_lines(np.arange(nt), [p_series[:nt]], ["p_obs"], "Observed pressure control", "pressure (arb.)")
-    st.pyplot(figp, use_container_width=True)
+    st.write(f"- Grid: **{nx}×{ny}**  |  Nt used: **{nt}**  |  Well (i,j): **{well}**  |  k_eff (geom mean): **{k_eff:.3g}**")
+    st.pyplot(_plot_lines(np.arange(nt), [p_series[:nt]], ["p_obs"], "Observed pressure control", "pressure (arb.)"), use_container_width=True)
 
 with colB:
     st.subheader("Static fields")
     st.pyplot(_plot_map(np.log10(np.maximum(k, 1e-12)), "log10 permeability"), use_container_width=True)
     st.pyplot(_plot_map(phi, "porosity"), use_container_width=True)
 
-# Parameters (base)
 base_params = dict(getattr(ve, "START_PARAMS_DEFAULT", {}))
 if not base_params:
     st.error("Your VE module does not expose START_PARAMS_DEFAULT. Add it to the VE file.")
     st.stop()
 
-param_keys = ["D0", "alpha_p", "src_amp", "prod_frac", "Swr", "Sgr_max", "hyst_rate", "mob_exp", "beta_sol", "thr_contact", "p_ref_bar", "sti_clip"]
+param_keys = ["D0","alpha_p","src_amp","prod_frac","Swr","Sgr_max","hyst_rate","mob_exp","beta_sol","thr_contact","p_ref_bar","sti_clip"]
 param_keys = [k for k in param_keys if k in base_params]
 
 st.markdown("---")
@@ -285,53 +305,56 @@ base_params = _dict_input(
     "Model parameters (baseline)",
     base_params,
     param_keys,
-    help_text="Tip: run calibration first, then run UQ around the calibrated parameters."
+    help_text="Tip: calibrate first on a representative case; then run UQ around the calibrated parameters."
 )
 
-# Optional calibration
-calib_params = base_params
+calib_params = dict(base_params)
 calib_info = None
 if do_calib:
     st.subheader("Local calibration (single case)")
     st.caption("Runs a local random search around the current parameters to reduce mismatch to the observation fields.")
     if st.button("Run calibration now"):
-        with st.spinner("Calibrating..."):
-            t0 = time.time()
-            # refine_best is implemented in your VE module
-            calib_params, calib_info = ve.refine_best(
-                phi, k_norm, well,
-                p_series[:nt], sg_obs[:nt],
-                start_params=base_params,
-                n_iter=int(n_iter),
-                step_scale=float(step_scale),
-                seed=int(calib_seed),
-                fit_pressure=bool(fit_pressure),
-                use_pred_p_for_vel=bool(use_pred_p_for_vel),
-            )
-            st.success(f"Calibration finished in {time.time()-t0:.1f}s")
-    if calib_info is not None:
-        st.json({"best_params": calib_params, "best_obj": calib_info.get("best_obj", None)})
+        if not hasattr(ve, "refine_best"):
+            st.error("Your VE module does not provide refine_best(). Disable calibration or add refine_best to the VE file.")
+        else:
+            with st.spinner("Calibrating..."):
+                t0 = time.time()
+                calib_params, calib_info = ve.refine_best(
+                    phi, k_norm, well,
+                    p_series[:nt], sg_obs[:nt],
+                    start_params=base_params,
+                    n_iter=int(n_iter),
+                    step_scale=float(step_scale),
+                    seed=int(calib_seed),
+                    fit_pressure=bool(fit_pressure),
+                    use_pred_p_for_vel=bool(use_pred_p_for_vel),
+                )
+                st.success(f"Calibration finished in {time.time()-t0:.1f}s")
+                st.session_state["calib"] = {"params": calib_params, "info": calib_info}
 
-# Run forward
+    saved = st.session_state.get("calib", None)
+    if saved is not None:
+        st.json({"best_params": saved["params"], "best_obj": saved["info"].get("best_obj", None)})
+        calib_params = dict(saved["params"])
+
 st.markdown("---")
 st.subheader("Baseline simulation (single realization)")
-run_now = st.button("Run baseline forward simulation")
-if run_now:
+
+if st.button("Run baseline forward simulation"):
     with st.spinner("Running VE forward model..."):
         t0 = time.time()
         sg_pred, diag = _run_forward(
             ve, phi, k_norm, well, p_series, calib_params, nt,
             fit_pressure=fit_pressure, use_pred_p_for_vel=use_pred_p_for_vel
         )
-        st.session_state["baseline"] = {"sg_pred": sg_pred, "diag": diag, "params": calib_params}
+        st.session_state["baseline"] = {"sg_pred": sg_pred, "diag": diag, "params": dict(calib_params)}
         st.success(f"Baseline run done in {time.time()-t0:.1f}s")
 
 baseline = st.session_state.get("baseline", None)
 if baseline is not None:
     sg_pred = baseline["sg_pred"]
-    diag = baseline["diag"]
+    diag = baseline["diag"] if isinstance(baseline.get("diag", {}), dict) else {}
 
-    # Maps
     vmin = float(min(sg_obs[tidx].min(), sg_pred[tidx].min()))
     vmax = float(max(sg_obs[tidx].max(), sg_pred[tidx].max()))
     c1, c2, c3 = st.columns(3, gap="medium")
@@ -342,74 +365,72 @@ if baseline is not None:
     with c3:
         st.pyplot(_plot_map(np.abs(sg_pred[tidx] - sg_obs[tidx]), f"|Error| (t={tidx})"), use_container_width=True)
 
-    # Time series metrics
-    rmse_t = _compute_rmse_map(sg_pred[:nt], sg_obs[:nt])
+    rmse_t = _compute_rmse_t(sg_pred[:nt], sg_obs[:nt])
     iou_t = _compute_iou_t(sg_pred[:nt], sg_obs[:nt], thr=float(thr))
-    area_obs = _area_t(sg_obs[:nt] > float(thr), dx=getattr(ve, "DX_DEFAULT", 1.0), dy=getattr(ve, "DY_DEFAULT", 1.0))
-    area_pred = _area_t(sg_pred[:nt] > float(thr), dx=getattr(ve, "DX_DEFAULT", 1.0), dy=getattr(ve, "DY_DEFAULT", 1.0))
+    dx = float(getattr(ve, "DX_DEFAULT", 1.0))
+    dy = float(getattr(ve, "DY_DEFAULT", 1.0))
+    area_obs = _area_t(sg_obs[:nt] > float(thr), dx=dx, dy=dy)
+    area_pred = _area_t(sg_pred[:nt] > float(thr), dx=dx, dy=dy)
     req_obs = _radius_eq_t(area_obs)
     req_pred = _radius_eq_t(area_pred)
 
-    st.columns(1)[0].pyplot(_plot_lines(np.arange(nt), [rmse_t], ["RMSE"], "RMSE(t)", "RMSE"), use_container_width=True)
-    st.columns(1)[0].pyplot(_plot_lines(np.arange(nt), [iou_t], ["IoU"], f"IoU(t) @ thr={thr:g}", "IoU"), use_container_width=True)
-    st.columns(1)[0].pyplot(_plot_lines(np.arange(nt), [area_obs, area_pred], ["obs", "pred"], f"Area(t) @ thr={thr:g}", "area"), use_container_width=True)
-    st.columns(1)[0].pyplot(_plot_lines(np.arange(nt), [req_obs, req_pred], ["obs", "pred"], f"Equivalent radius(t) @ thr={thr:g}", "radius"), use_container_width=True)
+    st.pyplot(_plot_lines(np.arange(nt), [rmse_t], ["RMSE"], "RMSE(t)", "RMSE"), use_container_width=True)
+    st.pyplot(_plot_lines(np.arange(nt), [iou_t], ["IoU"], f"IoU(t) @ thr={thr:g}", "IoU"), use_container_width=True)
+    st.pyplot(_plot_lines(np.arange(nt), [area_obs, area_pred], ["obs", "pred"], f"Area(t) @ thr={thr:g}", "area"), use_container_width=True)
+    st.pyplot(_plot_lines(np.arange(nt), [req_obs, req_pred], ["obs", "pred"], f"Equivalent radius(t) @ thr={thr:g}", "radius"), use_container_width=True)
 
-    # Trapping indices if present
-    if isinstance(diag, dict) and ("RTI" in diag and "STI" in diag):
+    if "RTI" in diag and "STI" in diag:
         rti = np.asarray(diag["RTI"][:nt], dtype=np.float32)
         sti = np.asarray(diag["STI"][:nt], dtype=np.float32)
-        st.columns(1)[0].pyplot(_plot_lines(np.arange(nt), [rti], ["RTI"], "Residual trapping index (RTI)", "RTI"), use_container_width=True)
-        st.columns(1)[0].pyplot(_plot_lines(np.arange(nt), [sti], ["STI"], "Solubility trapping index (STI)", "STI"), use_container_width=True)
+        st.pyplot(_plot_lines(np.arange(nt), [rti], ["RTI"], "Residual trapping index (RTI)", "RTI"), use_container_width=True)
+        st.pyplot(_plot_lines(np.arange(nt), [sti], ["STI"], "Solubility trapping index (STI)", "STI"), use_container_width=True)
 
-# UQ
 st.markdown("---")
 st.subheader("Uncertainty quantification (Monte Carlo around calibrated parameters)")
-if uq_on:
-    if st.button("Run Monte Carlo UQ"):
-        if baseline is None:
-            st.warning("Run baseline first (or at least load parameters). We'll proceed using current parameters.")
-        with st.spinner("Sampling and running Monte Carlo... (this can take a while)"):
-            t0 = time.time()
-            params_list = _mc_sample_params(calib_params, int(B), uq_mode, float(uq_scale), int(uq_seed))
 
-            # Run MC
-            stack = []
-            rti_stack = []
-            sti_stack = []
-            prog = st.progress(0)
-            for b, pset in enumerate(params_list, start=1):
-                sg_b, diag_b = _run_forward(
-                    ve, phi, k_norm, well, p_series, pset, nt,
-                    fit_pressure=fit_pressure, use_pred_p_for_vel=use_pred_p_for_vel
-                )
-                stack.append(sg_b[tidx])
-                if isinstance(diag_b, dict) and ("RTI" in diag_b and "STI" in diag_b):
-                    rti_stack.append(np.asarray(diag_b["RTI"][:nt], dtype=np.float32))
-                    sti_stack.append(np.asarray(diag_b["STI"][:nt], dtype=np.float32))
-                prog.progress(int(100 * b / max(1, len(params_list))))
+if uq_on and st.button("Run Monte Carlo UQ"):
+    with st.spinner("Sampling and running Monte Carlo... (this can take a while)"):
+        t0 = time.time()
+        params_list = _mc_sample_params(calib_params, int(B), uq_mode, float(uq_scale), int(uq_seed))
 
-            stack = np.asarray(stack, dtype=np.float32)  # (B,nx,ny)
+        stack = []
+        rti_stack = []
+        sti_stack = []
+        prog = st.progress(0)
+        for b_i, pset in enumerate(params_list, start=1):
+            sg_b, diag_b = _run_forward(
+                ve, phi, k_norm, well, p_series, pset, nt,
+                fit_pressure=fit_pressure, use_pred_p_for_vel=use_pred_p_for_vel
+            )
+            stack.append(sg_b[tidx])
+            if isinstance(diag_b, dict) and ("RTI" in diag_b and "STI" in diag_b):
+                rti_stack.append(np.asarray(diag_b["RTI"][:nt], dtype=np.float32))
+                sti_stack.append(np.asarray(diag_b["STI"][:nt], dtype=np.float32))
+            prog.progress(int(100 * b_i / max(1, len(params_list))))
 
-            q10 = np.quantile(stack, 0.10, axis=0)
-            q50 = np.quantile(stack, 0.50, axis=0)
-            q90 = np.quantile(stack, 0.90, axis=0)
-            width = q90 - q10
-            prob = (stack > float(thr)).mean(axis=0)
+        stack = np.asarray(stack, dtype=np.float32)  # (B,nx,ny)
 
-            st.session_state["uq"] = {
-                "tidx": int(tidx),
-                "thr": float(thr),
-                "q10": q10, "q50": q50, "q90": q90,
-                "width": width,
-                "prob": prob,
-                "params_list": params_list,
-            }
-            if rti_stack and sti_stack:
-                st.session_state["uq"]["rti_stack"] = np.asarray(rti_stack, dtype=np.float32)
-                st.session_state["uq"]["sti_stack"] = np.asarray(sti_stack, dtype=np.float32)
+        q10 = np.quantile(stack, 0.10, axis=0)
+        q50 = np.quantile(stack, 0.50, axis=0)
+        q90 = np.quantile(stack, 0.90, axis=0)
+        width = q90 - q10
+        prob = (stack > float(thr)).mean(axis=0)
 
-            st.success(f"UQ done in {time.time()-t0:.1f}s (B={len(params_list)})")
+        uq_payload = {
+            "tidx": int(tidx),
+            "thr": float(thr),
+            "q10": q10, "q50": q50, "q90": q90,
+            "width": width,
+            "prob": prob,
+            "params_list": params_list,
+            "meta": {"B": int(B), "mode": uq_mode, "scale": float(uq_scale), "seed": int(uq_seed)}
+        }
+        if rti_stack and sti_stack:
+            uq_payload["rti_stack"] = np.asarray(rti_stack, dtype=np.float32)
+            uq_payload["sti_stack"] = np.asarray(sti_stack, dtype=np.float32)
+
+        st.session_state["uq"] = uq_payload
+        st.success(f"UQ done in {time.time()-t0:.1f}s (B={len(params_list)})")
 
 uq = st.session_state.get("uq", None)
 if uq is not None:
@@ -430,16 +451,18 @@ if uq is not None:
     with c5:
         st.pyplot(_plot_map(uq["prob"], f"P(Sg>{thr:g})", vmin=0.0, vmax=1.0), use_container_width=True)
 
-    # RTI/STI bands if available
     if "rti_stack" in uq and "sti_stack" in uq:
         rti_s = uq["rti_stack"]  # (B,nt)
         sti_s = uq["sti_stack"]
-        q = lambda A, qq: np.quantile(A, qq, axis=0)
+
+        def q(A, qq):
+            return np.quantile(A, qq, axis=0)
+
         r10, r50, r90 = q(rti_s, 0.10), q(rti_s, 0.50), q(rti_s, 0.90)
         s10, s50, s90 = q(sti_s, 0.10), q(sti_s, 0.50), q(sti_s, 0.90)
 
-        fig, ax = plt.subplots(figsize=(7.0, 3.6))
         t = np.arange(r50.shape[0])
+        fig, ax = plt.subplots(figsize=(7.0, 3.6))
         ax.plot(t, r50, label="RTI P50")
         ax.fill_between(t, r10, r90, alpha=0.25, label="RTI P10–P90")
         ax.set_title("RTI uncertainty band")
@@ -461,28 +484,11 @@ if uq is not None:
         fig.tight_layout()
         st.pyplot(fig, use_container_width=True)
 
-# Export
+
 st.markdown("---")
 st.subheader("Export (figures + JSON)")
 Path(out_dir).mkdir(parents=True, exist_ok=True)
 
-if st.button("Export current baseline/UQ to out_dir"):
-    payload = {"sim_id": int(sim_id), "nt": int(nt), "tidx": int(tidx), "thr": float(thr), "well": list(map(int, well))}
-    # baseline
-    if baseline is not None:
-        payload["params"] = baseline["params"]
-    # uq (maps can be large; save as npy)
-    if uq is not None:
-        np.save(Path(out_dir)/f"sim{sim_id}_q10_t{tidx}.npy", uq["q10"])
-        np.save(Path(out_dir)/f"sim{sim_id}_q50_t{tidx}.npy", uq["q50"])
-        np.save(Path(out_dir)/f"sim{sim_id}_q90_t{tidx}.npy", uq["q90"])
-        np.save(Path(out_dir)/f"sim{sim_id}_width_t{tidx}.npy", uq["width"])
-        np.save(Path(out_dir)/f"sim{sim_id}_prob_thr{thr:g}_t{tidx}.npy", uq["prob"])
-        payload["uq"] = {"B": len(uq["params_list"]), "mode": uq_mode, "scale": float(uq_scale), "seed": int(uq_seed)}
-    (Path(out_dir)/f"sim{sim_id}_run_summary.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    st.success(f"Saved to {out_dir}")
-
-# Optional zip download
 def _zip_folder(folder: Path) -> bytes:
     bio = io.BytesIO()
     with zipfile.ZipFile(bio, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -490,6 +496,23 @@ def _zip_folder(folder: Path) -> bytes:
             if p.is_file():
                 zf.write(p, arcname=str(p.relative_to(folder)))
     return bio.getvalue()
+
+if st.button("Export current baseline/UQ to out_dir"):
+    payload = {
+        "sim_id": int(sim_id), "nt": int(nt), "tidx": int(tidx), "thr": float(thr),
+        "well": list(map(int, well)), "fit_pressure": bool(fit_pressure), "use_pred_p_for_vel": bool(use_pred_p_for_vel)
+    }
+    if baseline is not None:
+        payload["params"] = baseline["params"]
+    if uq is not None:
+        np.save(Path(out_dir)/f"sim{sim_id}_q10_t{tidx}.npy", uq["q10"])
+        np.save(Path(out_dir)/f"sim{sim_id}_q50_t{tidx}.npy", uq["q50"])
+        np.save(Path(out_dir)/f"sim{sim_id}_q90_t{tidx}.npy", uq["q90"])
+        np.save(Path(out_dir)/f"sim{sim_id}_width_t{tidx}.npy", uq["width"])
+        np.save(Path(out_dir)/f"sim{sim_id}_prob_thr{thr:g}_t{tidx}.npy", uq["prob"])
+        payload["uq"] = uq["meta"]
+    (Path(out_dir)/f"sim{sim_id}_run_summary.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    st.success(f"Saved to {out_dir}")
 
 if Path(out_dir).exists():
     zbytes = _zip_folder(Path(out_dir))
